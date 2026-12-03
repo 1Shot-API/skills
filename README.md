@@ -58,7 +58,7 @@ Guides a coding agent in embedding the **1Shot Wallet** from a Host Layer app us
 
 ### `public-relayer`
 
-Integrate a client app with the 1Shot public relayer JSON-RPC API for gas-abstracted EIP-7710 delegated transactions. Use when the host or backend calls `relayer_*` methods directly (not for embed-only wallet sends — use `1shot-wallet` for that). Pair with **agent-wallet** for Path D (local EOA `aw redelegate` / `auth7702` + estimate/send).
+Integrate a client app with the 1Shot public relayer JSON-RPC API for gas-abstracted EIP-7710 delegated transactions, and for sponsored Solana transactions (the relayer pays the SOL fee, the user pays in USDC). Use when the host or backend calls `relayer_*` methods directly (not for embed-only wallet sends — use `1shot-wallet` for that). Pair with **agent-wallet** for Path D (local EOA `aw redelegate` / `auth7702` + estimate/send).
 
 ### `ows-branding-layer`
 

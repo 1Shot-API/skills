@@ -1,6 +1,6 @@
 # Solana
 
-Use this guide when the user asks to build on Solana with the 1Shot Node SDK: Solana server wallets, SOL transfers, calling Solana programs (Anchor or native), SPL Token / Token-2022 mints, or reading Solana execution results and webhooks.
+Use this guide when the user asks to build on Solana with the 1Shot Node SDK: Solana server wallets, SOL transfers, calling Solana programs (Anchor or native), SPL Token / Token-2022 mints, sponsoring (paying the fee for) transactions their own app builds, or reading Solana execution results and webhooks.
 
 1Shot runs Solana next to EVM chains, but with its own definitions. Instead of Contract Methods, you register **programs** and call their **instructions**, and you operate on **mints** through built-in token operations. Wallets, executions (`client.transactions`), webhooks and quotas are shared with EVM.
 
@@ -11,13 +11,14 @@ Use this guide when the user asks to build on Solana with the 1Shot Node SDK: So
 - programs: Anchor IDL import, manual programs and instructions, account reads
 - instructions: simulate, estimate, encode, execute
 - mints: register or create, transfer, mintTo, burn, createAta, freeze, thaw, info, balances
+- batches: transactions you build and your users sign, with a 1Shot wallet as fee payer
 - execution results and the `solana` receipt
-- webhooks for Solana executions
+- webhooks for Solana executions, including delivery to an endpoint without a trigger
 - what is EVM-only
 
 ## MCP Tool
 
-The 1Shot API MCP server does not manage Solana programs, instructions or mints yet. Use the SDK (or the REST API) for them.
+The 1Shot API MCP server does not manage Solana programs, instructions, mints or batches yet. Use the SDK (or the REST API) for them.
 
 ## SDK Setup
 
@@ -25,7 +26,7 @@ The 1Shot API MCP server does not manage Solana programs, instructions or mints 
 npm install @1shotapi/client-sdk
 ```
 
-Solana support needs `@1shotapi/client-sdk` 1.2.0 or later. Older versions reject negative chain ids.
+Solana support needs `@1shotapi/client-sdk` 1.2.0 or later (older versions reject negative chain ids). `client.solanaBatches` needs 1.3.0 or later.
 
 ```ts
 import { OneShotClient } from "@1shotapi/client-sdk";
@@ -184,7 +185,7 @@ const fee = await client.solanaInstructions.estimate(transferSol.id, call);
 // fee.totalLamports = baseFeeLamports + priorityFeeLamports + rentLamports
 
 const execution = await client.solanaInstructions.execute(transferSol.id, call);
-// execution.id is a Transaction id; see section 6
+// execution.id is a Transaction id; see section 7
 ```
 
 `encode` returns the resolved, unsigned plan (accounts and base64 instruction data) without sending anything. Use it to debug account resolution.
@@ -234,7 +235,60 @@ const { tokenAccount } = await client.solanaMints.balance(mint.id, "9WzD...");
 
 `transfer` and `burn` move tokens from the wallet's own token account. `mintTo` needs the wallet to be the mint authority, and `freeze` / `thaw` need it to be the freeze authority.
 
-## 6) Execution Results
+## 6) Batches: Transactions You Build
+
+Use `client.solanaBatches` when your app builds the transaction itself (any programs, any instructions) and 1Shot only pays the fee. The flow:
+
+1. Build the transaction with the wallet's address as **fee payer** (static account 0). Set your own compute budget (`SetComputeUnitLimit`, `SetComputeUnitPrice`).
+2. Optionally `simulate` it before anyone signs, to check it and get the exact fee.
+3. Have every other signer sign. Leave the fee payer's signature empty.
+4. `execute` the Base64 wire transaction. 1Shot checks it, adds only the fee payer's signature and broadcasts.
+
+```ts
+import {
+  address, appendTransactionMessageInstructions, compileTransaction, createTransactionMessage,
+  getBase64EncodedWireTransaction, partiallySignTransaction, pipe,
+  setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash,
+} from "@solana/kit";
+
+const feePayer = address(wallet.accountAddress); // the 1Shot wallet, not a signer you hold
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m), // instructions signed by `user`
+);
+const compiled = compileTransaction(message);
+
+const quote = await client.solanaBatches.simulate({
+  walletId,
+  transaction: getBase64EncodedWireTransaction(compiled), // signatures may be missing here
+});
+// quote.success, quote.logs, quote.feeLamports (the exact fee)
+
+const signed = await partiallySignTransaction([user.keyPair], compiled);
+const execution = await client.solanaBatches.execute({
+  walletId,
+  transaction: getBase64EncodedWireTransaction(signed),
+  webhookEndpointId: endpoint.id, // optional: deliver this execution's events to this endpoint
+  sponsorOnly: true, // optional: refuse any instruction that references the fee payer
+  memo: "Order #1201", // optional: stored on the Transaction only, not written on chain
+});
+// execution.name === "Solana Batch", execution.functionName === "batch"
+// execution.solanaBatch: { version, messageHash, instructionCount, usesLookupTables, lookupTableAddresses, instructions }
+```
+
+Rules:
+
+- Legacy, version 0 and version 1 messages are accepted; existing address lookup tables are allowed.
+- 1Shot never changes the message, because the other signatures cover its exact bytes. So it cannot re-sign with a new blockhash: a blockhash lives about a minute, and an expired one is final (a `BlockhashExpiredError` up front, or a Failed execution). Build, sign and execute promptly, and build again on expiry.
+- The same message cannot be executed twice (it is refused with a 400).
+- Before signing, 1Shot simulates the transaction again; if it would fail, the execution is Failed and no fee is spent.
+- `sponsorOnly: true` makes sure the wallet only pays the fee: no instruction may debit it or use it as an account.
+- Only API credentials that are not restricted to specific contract methods, instructions or mints can simulate or execute batches.
+- Batches count against the execution quota like any other execution.
+
+## 7) Execution Results
 
 Every execute, mint operation and SOL transfer is a Transaction in `client.transactions`.
 
@@ -242,27 +296,29 @@ Every execute, mint operation and SOL transfer is a Transaction in `client.trans
 const tx = await client.transactions.get(execution.id);
 // tx.status: "Pending" | "Submitted" | "Completed" | "Failed" | "Retrying"
 // tx.transactionHash: the base58 signature, once Submitted
-// tx.contractMethodIds: [instructionId] or [mintId]; [] for SOL transfers
-// tx.name / tx.functionName: instruction name and instructionName, or mint name and operation
+// tx.contractMethodIds: [instructionId] or [mintId]; [] for SOL transfers and batches
+// tx.name / tx.functionName: instruction name and instructionName, mint name and operation, or "Solana Batch" / "batch"
+// tx.solanaBatch: the batch summary (section 6); null otherwise
 // tx.gasPrice, tx.gasLimit, tx.gasUsed: always null on Solana
 // tx.solana: { signature, slot, blockTime, feeLamports, computeUnitsConsumed,
 //              confirmationStatus, err, programLogs, ephemeralAddresses? } once confirmed
 ```
 
 - **Completed** means the transaction reached the `confirmed` commitment. Reaching `finalized` later only updates `solana.confirmationStatus`; no second webhook is sent.
-- **Failed** covers on-chain errors (see `failureReason`, `solana.err` and `solana.programLogs`) and transactions whose blockhash expired after 1Shot's re-sign attempts. A confirmed transaction that is later dropped before finalizing is corrected to Failed (rare).
+- **Failed** covers on-chain errors (see `failureReason`, `solana.err` and `solana.programLogs`), transactions whose blockhash expired after 1Shot's re-sign attempts, and batches whose blockhash expired or whose pre-sign simulation failed. A confirmed transaction that is later dropped before finalizing is corrected to Failed (rare).
 - Filter history with `client.transactions.list(businessId, { chainId: -2, contractMethodId: instructionOrMintId })`.
 
-## 7) Webhooks
+## 8) Webhooks
 
 Solana executions fire the same `TransactionExecutionSubmitted`, `TransactionExecutionSuccess` and `TransactionExecutionFailure` events as EVM (see [webhooks.md](webhooks.md)).
 
 - Put instruction or mint ids in a trigger's `contractMethodIds` to filter by definition, or set `callbackUrl` on the instruction or mint to create a trigger for it.
-- In the payload, `chainTechnology` is `1`, `transactionReceipt` is `null`, `logs` is empty, and `solana` carries the receipt described in section 6.
+- A batch has no definition id, so triggers never match it. Pass `webhookEndpointId` to `solanaBatches.execute` instead: the endpoint (one of the wallet's business) receives that execution's Submitted, Success and Failure events directly, without a trigger, and the payload carries `webhookEndpointId`.
+- In the payload, `chainTechnology` is `1`, `transactionReceipt` is `null`, `logs` is empty, and `solana` carries the receipt described in section 7.
 
-## 8) EVM-Only Features
+## 9) EVM-Only Features
 
-These are not available on Solana chains: contract methods and the smart contract library, contract events, `chains.getFees` and `chains.getCode`, wallet signatures (EIP-3009, Permit2, typed data, message signing), delegations, ERC-7702, x402 and 1ShotPay. Program deployment, address lookup tables and Token-2022 extensions such as transfer hooks are not supported.
+These are not available on Solana chains: contract methods and the smart contract library, contract events, `chains.getFees` and `chains.getCode`, wallet signatures (EIP-3009, Permit2, typed data, message signing), delegations, ERC-7702, x402 and 1ShotPay. Program deployment, creating address lookup tables (batches may use existing ones) and Token-2022 extensions such as transfer hooks are not supported.
 
 ## Safety Checks
 
@@ -272,3 +328,4 @@ These are not available on Solana chains: contract methods and the smart contrac
 - Keep the wallet funded for fees and rent; `estimate` gives the cost of one call.
 - Use devnet (`-2`) while developing; mainnet (`-1`) moves real funds.
 - Treat Completed as confirmed, not finalized, when the value at stake needs finality.
+- For batches, simulate before asking users to sign, use `sponsorOnly: true` unless an instruction really needs the fee payer, and execute right after signing.

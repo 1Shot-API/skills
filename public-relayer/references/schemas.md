@@ -40,6 +40,12 @@ The full machine-readable spec is in `openrpc.json` at the root of the relayer r
 | `relayer_send7710Transaction`               | Submit one ERC-7710 delegated bundle on a single chain.                                                       |
 | `relayer_send7710TransactionMultichain`     | Submit per-chain ERC-7710 bundles atomically (fee on chain A, work on chain B).                               |
 | `relayer_getStatus`                         | Poll the status of a submitted task by `TaskId`.                                                              |
+| `relayer_estimateSolanaTransaction`         | Quote a sponsored Solana transaction (fee, required payment, signed quote); see `solana.md`.                    |
+| `relayer_sendSolanaTransaction`             | Submit a user-signed sponsored Solana transaction; see `solana.md`.                                            |
+
+`relayer_getCapabilities` and `relayer_getFeeData` also accept a `SolanaChainId` (e.g. `"solana:devnet"`), and `relayer_getStatus` works for Solana tasks; the Solana shapes are in [solana.md](solana.md).
+
+**Rate limit:** the estimate and send methods share a per-IP limit counted per JSON-RPC call (a batch of n costs n). Over it, every request in the body gets `4203` with `data.retryAfterSeconds`. The read methods are not limited.
 
 The legacy `relayer_sendTransaction` and `relayer_sendTransactionMultichain` (OKX gasless flow) are intentionally **not** covered here.
 
@@ -311,6 +317,18 @@ type BaseStatus = {
 };
 ```
 
+```ts
+type StatusReceipt = {
+  blockHash: string | null; // null where the chain has no equivalent (Solana)
+  blockNumber: string | null; // null for Solana
+  gasUsed: string; // gas used (EVM), or the fee in lamports (Solana)
+  transactionHash: string; // tx hash (EVM), or the base58 signature (Solana)
+  logs?: StatusLog[];
+};
+```
+
+For a Solana task, `chainId` is the `SolanaChainId` and `hash` is the signature. Rejected (400) means the transaction never landed and no fee was charged; Reverted (500) means it landed and failed. See [solana.md](solana.md#status-and-webhooks).
+
 Always handle `100`, `110`, `200`, `400`, `500` explicitly. Stop polling on any of `200/400/500`.
 
 ---
@@ -329,7 +347,7 @@ Always handle `100`, `110`, `200`, `400`, `500` explicitly. Stop polling on any 
 | 4200   | Insufficient Payment       | `feeAmount` below `minFee` or computed quote; floor at `minFee`.                                             |
 | 4201   | Invalid Signature          | Re-sign delegation with fresh `salt`; verify signer matches `delegator`.                                     |
 | 4202   | Unsupported Payment Token  | Token not in `relayer_getCapabilities.tokens` for this chain.                                                |
-| 4203   | Rate Limit Exceeded        | Backoff and retry; consider batching.                                                                        |
+| 4203   | Rate Limit Exceeded        | Wait `data.retryAfterSeconds` (also the `Retry-After` header), then retry. A batch costs one unit per estimate/send call, so batching does not help. |
 | 4204   | Quote Expired              | Re-run estimate or refetch `relayer_getFeeData`; resubmit within ≤30 seconds.                                |
 | 4205   | Insufficient Balance       | Delegator/sponsor lacks token balance for the planned transfers.                                             |
 | 4206   | Unsupported Chain          | `chainId` not in capabilities.                                                                               |
