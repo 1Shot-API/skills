@@ -173,15 +173,19 @@ wallet.solana.register({
     // → signer.solana.signTransaction → { signatures }
   },
   async signAndSendTransaction(params) {
-    // Same consent → sign → attach wire → Alchemy sendRawTransaction
-    // → { signature: SolanaTransactionHash }
+    // Same consent + fee choice (SOL, or a token via the 1Shot Relayer)
+    // SOL: sign → attach wire → Alchemy sendRawTransaction
+    // Token: rebuild with the relayer as fee payer → sign → relayer estimate + send
+    // → { signature: SolanaTransactionHash } (the fee payer's signature)
   },
 });
 ```
 
-**Tx ownership:** Branding owns Alchemy simulate/submit for `signAndSendTransaction`. Fee payer must be the user; reject extra required signers. Hosts never pass an Alchemy key.
+**Tx ownership:** Branding owns Alchemy simulate/submit for `signAndSendTransaction`. The Host's message must have the user as fee payer; reject extra required signers. Hosts never pass an Alchemy key.
 
-Mirror pattern: embedded-wallet `registerSolanaProvider` + `SolanaSignModals` (and `registerBitcoinProvider` for Bitcoin). Configure copy keys: `copy.solanaSign`, `copy.siws`, `copy.solanaSignAndSend`, `copy.solana` (shell + SPL Add Asset / rent warnings).
+**Fee sponsoring (`signAndSendTransaction` only):** when the chain uses the relayer and `relayer_getCapabilities` lists the cluster, offer each relayer token next to SOL and default to the first token whose balance covers the quote. For a token, Branding (never the Host) rebuilds the message: relayer as fee payer, fresh blockhash, compute budget within the relayer's caps, and one `TransferChecked` to the relayer's fee receiver appended last. Host instructions keep their order and index; check that before showing or signing. Sign first, then call `relayer_estimateSolanaTransaction` on the signed bytes and `relayer_sendSolanaTransaction` at once (the quote lives 30 s); ask the user again if the fee rose. Return the `hash` from `relayer_getStatus`, never the user's signature. Offer SOL only, with the reason, for lookup-table, v1 and durable-nonce transactions, ones that reference the relayer's accounts or repeat a Compute Budget instruction, and ones over the instruction, size, signature or compute limits. `signTransaction` is never sponsored: the Host broadcasts those bytes, so keep rejecting a message whose fee payer is not the user. Rent always comes from the user's SOL.
+
+Mirror pattern: embedded-wallet `registerSolanaProvider` + `SolanaSignModals` (and `registerBitcoinProvider` for Bitcoin). Configure copy keys: `copy.solanaSign`, `copy.siws`, `copy.solanaSignAndSend` (incl. `relayerFeePayerLabel`, `relayerFeeInstruction`), `copy.paymentFee` (fee estimate, “Pay with” choice, and the notices for transactions the relayer cannot sponsor), `copy.solana` (shell + SPL Add Asset / rent warnings).
 
 ### Solana SPL / tracked assets
 

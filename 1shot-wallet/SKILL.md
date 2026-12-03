@@ -89,8 +89,8 @@ proxy.solana.unregisterSolanaWallet();
 | Connect | Calls Branding `solana.getAccountAddress` (session → cache → signer) |
 | `signMessage` | Branding consent (`SolanaSignModal`) → Ed25519; Standard returns `{ signedMessage: input.message, signature, signatureType: "ed25519" }` |
 | `signIn` (SIWS) | Branding builds CAIP-122 message + `SiwsModal`; returns `{ account, signedMessage, signature }` — verifiers must use returned bytes |
-| `signTransaction` | Branding consent → Ed25519 over message bytes; Host merges into wire. No Branding RPC submit. Cluster must match wallet Solana selection when provided. |
-| `signAndSendTransaction` | Same consent + sign; **Branding submits via Alchemy** and returns a base58 tx signature. Hosts do not supply an RPC URL or API key. Fee payer must be the user. |
+| `signTransaction` | Branding consent → Ed25519 over message bytes; Host merges into wire. No Branding RPC submit. Cluster must match wallet Solana selection when provided. Fee payer must be the user, who pays the fee in SOL: the 1Shot Relayer never takes part. |
+| `signAndSendTransaction` | Same consent + sign; **Branding submits via Alchemy** and returns a base58 tx signature. Hosts do not supply an RPC URL or API key. Build it with the user as fee payer; the user may then pay the fee in a token through the 1Shot Relayer (below). |
 
 Wire methods also exist on `proxy.solana` for non-Standard hosts:
 
@@ -110,6 +110,25 @@ const { account, signedMessage, signature } = await proxy.solana.signIn({
 // Prefer Wallet Standard for txs (Host builds wire; Branding submits on signAndSend):
 // wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ account, chain, transaction })
 ```
+
+#### `signAndSendTransaction` fee sponsoring
+
+The consent modal lets the user pay the network fee in SOL or, when the 1Shot Relayer supports the cluster, in a token (USDC today). The Host does nothing to opt in and must not wire the relayer in itself: always build the transaction with the user as fee payer.
+
+When the user picks a token, the wallet rebuilds the transaction before signing:
+
+- the 1Shot Relayer becomes the fee payer, and the blockhash is replaced with a fresh one;
+- a compute unit limit and price are set (yours are kept when within the relayer's caps);
+- one SPL `TransferChecked` paying the relayer is appended as the last instruction;
+- your instructions keep their order and index.
+
+What this means for the Host:
+
+- **Use the returned signature.** A Solana transaction id is the fee payer's signature, so the id is the relayer's, not one you can derive from the transaction you built. Never pre-compute it.
+- The call resolves once the transaction has been submitted, not confirmed. Confirm it with your own RPC.
+- Send options such as `skipPreflight` have no effect on a sponsored transaction.
+- Rent is still paid by the user in SOL: the relayer pays the fee only and funds no accounts.
+- Sponsoring is not offered, and the user pays in SOL, for transactions that use address lookup tables or a v1 message, use a durable nonce, already reference the relayer's accounts, repeat a Compute Budget instruction, or have no room for the added instructions (instruction count, 1232-byte size, signature or compute limits). The modal states the reason. Nothing that works with SOL is rejected.
 
 Switch the wallet to the target Solana cluster (`switchChain` / UI) before signing txs. Branding must `wallet.solana.register(provider)` or Host calls reject.
 
