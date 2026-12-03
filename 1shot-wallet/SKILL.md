@@ -43,6 +43,17 @@ Safari create (first-party tab):
 npm install @1shotapi/ows-provider @1shotapi/ows-types
 ```
 
+## Local development needs HTTPS
+
+**Serve your own app over `https://` while you develop. `http://localhost` is not enough.** The wallet is always loaded from an HTTPS origin, and passkeys only work when every page above the wallet iframe is HTTPS too. Browsers treat `http://localhost` as trusted for some passkey operations but not all of them, so it can appear to work and then fail. This is the first thing to set up, before any wallet code.
+
+- **What goes wrong on `http://`:** the wallet loads and looks normal, but creating an account or logging in fails at the passkey step. The error in the wallet does not mention HTTPS, so it is easy to chase the wrong cause. If account creation fails during local development, check the address bar first.
+- **How to fix it:** it depends on your dev stack, so there is no single recipe. Common routes are a locally trusted certificate (for example [mkcert](https://github.com/FiloSottile/mkcert)) passed to your dev server's HTTPS option, your framework's own HTTPS flag, or an HTTPS tunnel such as ngrok in front of the dev server.
+- **Working example:** the test host in the embedded-wallet repo, [`host/`](https://github.com/1Shot-API/embedded-wallet/tree/main/host). Its [README](https://github.com/1Shot-API/embedded-wallet/blob/main/host/README.md) has the mkcert commands, and `host/vite.config.mjs` with `host/wallet-url.mjs` shows the certificate being handed to Vite's `server.https`.
+- **Agents:** do this before running or testing any passkey flow, and open the app at its `https://` URL. A browser you drive must also trust the certificate, or the page will not load.
+
+Production needs nothing extra: a deployed site is already HTTPS.
+
 ## Minimal setup
 
 ```typescript
@@ -134,7 +145,7 @@ Switch the wallet to the target Solana cluster (`switchChain` / UI) before signi
 
 ### Local / HTTPS notes
 
-- Passkeys require a **secure-context ancestor chain**. The Host page must be HTTPS (or `localhost`) when the wallet iframe is HTTPS.
+- Passkeys require a **secure-context ancestor chain**. The Host page must be HTTPS, including in local development: `http://localhost` fails at the passkey step. See [Local development needs HTTPS](#local-development-needs-https).
 - Dev wallet URL: your ngrok or local Vite origin root (e.g. `https://….ngrok-free.app/`).
 - Production wallet URL: **`https://wallet.1shotapi.com/`** (Signing Layer at `/signer/` on the same origin — do not embed `/signer/` from the host). Branding and Signing are same-origin only; `/signer/` is served with `frame-ancestors 'self'`.
 - Safari / iOS WebKit cannot create passkeys inside a **cross-origin** wallet iframe. The branding layer detects this and opens **`https://wallet.1shotapi.com/create/`** in a new tab (same origin as the wallet). Allow pop-ups from the embedding page so that handoff can complete; no host code changes are required.
@@ -573,8 +584,9 @@ direct parent frame**. It refuses, before Postmate sees the message:
   `safari-web-extension:`) or an opaque (`null`) origin.
 
 A refused embedder simply never connects: `OWSProxy.create` does not resolve.
-Embed the wallet with `OWSProxy` from a normal `https://` page (or
-`http://localhost` in development).
+Embed the wallet with `OWSProxy` from a normal `https://` page. In development
+that means serving your local app over HTTPS as well (see
+[Local development needs HTTPS](#local-development-needs-https)).
 
 Browser-extension hosting is **shelved**. Any installed extension could frame
 the wallet and the wallet cannot tell which one it is, so it could make the
