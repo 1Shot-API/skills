@@ -58,7 +58,7 @@ try {
 
 Also available: `wallet.requestHide()`. Host wire event `ows:releaseDisplay` is reached via `DisplaySession.release()` / hide paths — branding apps should prefer `display.hide()`.
 
-Host `OWSProxy` shows a lower-right opaque flyout (no modal backdrop).
+Host `OWSProxy` shows an opaque flyout (no modal backdrop), lower-right by default; the Host may move it, e.g. center it, so Branding must not assume a corner.
 
 **App concerns (not SDK):**
 

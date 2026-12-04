@@ -79,6 +79,43 @@ const accounts = await proxy.ethereum.request({ method: "eth_requestAccounts" })
 proxy.solana.registerSolanaWallet(); // optional { name?, icon? }
 ```
 
+### Display mode and popup position
+
+`OWSProxy.create` takes `presentationMode` (`EWalletPresentationMode` from `@1shotapi/ows-provider`), fixed for the life of the proxy:
+
+| Mode | Use | Behaviour |
+|------|-----|-----------|
+| `Flyout` (default) | **Almost every app.** | Hidden until the wallet needs the user (`eth_requestAccounts`, a signature, `showWallet()`), then shown as a popup of `walletSizeX` × `walletSizeY` (default 360 × 600). On narrow screens (under `walletSizeX + 32px`) it becomes a full-screen drawer. |
+| `Inline` | Wallet permanently embedded in a page slot (sidebar, settings panel, extension). | Always visible, fills the `create()` container; you size the container. Pair with `features.hideCloseBox`. |
+
+**The popup opens in the lower-right corner by default**, 16px from the edges. To put it somewhere else, set CSS custom properties on the `create()` container or any ancestor (`:root` works). Plain `top` / `right` / `bottom` / `left` rules on the container do nothing, because `ows-provider` writes the position inline with `!important`; only these variables are read:
+
+| Custom property | Default |
+|-----------------|---------|
+| `--ows-flyout-top` | `auto` |
+| `--ows-flyout-right` | `16px` |
+| `--ows-flyout-bottom` | `16px` |
+| `--ows-flyout-left` | `auto` |
+| `--ows-flyout-transform` | `none` |
+
+To center the popup in the window:
+
+```css
+#wallet-container {
+  --ows-flyout-top: 50%;
+  --ows-flyout-left: 50%;
+  --ows-flyout-right: auto;
+  --ows-flyout-bottom: auto;
+  --ows-flyout-transform: translate(-50%, -50%);
+}
+```
+
+- Set the opposite side to `auto` whenever you set one (`top` with `bottom: auto`, `left` with `right: auto`), or the popup stretches between both edges.
+- A centered popup taller than the window is cut off at top and bottom; lower `walletSizeY` if your users have short windows.
+- The narrow-screen drawer ignores these properties.
+- With the wagmi connector (`@1shotapi/wagmi-connector`), which creates its own container unless you pass `container`, set the variables on `:root` or pass your own `container`.
+- Needs `@1shotapi/ows-provider` 0.10.0 or later; older versions always use the lower-right corner.
+
 ### Solana — Wallet Standard (`proxy.solana`)
 
 Solana dapps discover wallets via **Wallet Standard** on the Host page (not a Phantom `window.solana` shim). Opt in explicitly after `OWSProxy.create`:
