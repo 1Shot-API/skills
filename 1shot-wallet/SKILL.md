@@ -43,6 +43,17 @@ Safari create (first-party tab):
 npm install @1shotapi/ows-provider @1shotapi/ows-types
 ```
 
+## Local development needs HTTPS
+
+**Serve your own app over `https://` while you develop. `http://localhost` is not enough.** The wallet is always loaded from an HTTPS origin, and passkeys only work when every page above the wallet iframe is HTTPS too. Browsers treat `http://localhost` as trusted for some passkey operations but not all of them, so it can appear to work and then fail. This is the first thing to set up, before any wallet code.
+
+- **What goes wrong on `http://`:** the wallet loads and looks normal, but creating an account or logging in fails at the passkey step. The error in the wallet does not mention HTTPS, so it is easy to chase the wrong cause. If account creation fails during local development, check the address bar first.
+- **How to fix it:** it depends on your dev stack, so there is no single recipe. Common routes are a locally trusted certificate (for example [mkcert](https://github.com/FiloSottile/mkcert)) passed to your dev server's HTTPS option, your framework's own HTTPS flag, or an HTTPS tunnel such as ngrok in front of the dev server.
+- **Working example:** the test host in the embedded-wallet repo, [`host/`](https://github.com/1Shot-API/embedded-wallet/tree/main/host). Its [README](https://github.com/1Shot-API/embedded-wallet/blob/main/host/README.md) has the mkcert commands, and `host/vite.config.mjs` with `host/wallet-url.mjs` shows the certificate being handed to Vite's `server.https`.
+- **Agents:** do this before running or testing any passkey flow, and open the app at its `https://` URL. A browser you drive must also trust the certificate, or the page will not load.
+
+Production needs nothing extra: a deployed site is already HTTPS.
+
 ## Minimal setup
 
 ```typescript
@@ -68,6 +79,43 @@ const accounts = await proxy.ethereum.request({ method: "eth_requestAccounts" })
 proxy.solana.registerSolanaWallet(); // optional { name?, icon? }
 ```
 
+### Display mode and popup position
+
+`OWSProxy.create` takes `presentationMode` (`EWalletPresentationMode` from `@1shotapi/ows-provider`), fixed for the life of the proxy:
+
+| Mode | Use | Behaviour |
+|------|-----|-----------|
+| `Flyout` (default) | **Almost every app.** | Hidden until the wallet needs the user (`eth_requestAccounts`, a signature, `showWallet()`), then shown as a popup of `walletSizeX` × `walletSizeY` (default 360 × 600). On narrow screens (under `walletSizeX + 32px`) it becomes a full-screen drawer. |
+| `Inline` | Wallet permanently embedded in a page slot (sidebar, settings panel, extension). | Always visible, fills the `create()` container; you size the container. Pair with `features.hideCloseBox`. |
+
+**The popup opens in the lower-right corner by default**, 16px from the edges. To put it somewhere else, set CSS custom properties on the `create()` container or any ancestor (`:root` works). Plain `top` / `right` / `bottom` / `left` rules on the container do nothing, because `ows-provider` writes the position inline with `!important`; only these variables are read:
+
+| Custom property | Default |
+|-----------------|---------|
+| `--ows-flyout-top` | `auto` |
+| `--ows-flyout-right` | `16px` |
+| `--ows-flyout-bottom` | `16px` |
+| `--ows-flyout-left` | `auto` |
+| `--ows-flyout-transform` | `none` |
+
+To center the popup in the window:
+
+```css
+#wallet-container {
+  --ows-flyout-top: 50%;
+  --ows-flyout-left: 50%;
+  --ows-flyout-right: auto;
+  --ows-flyout-bottom: auto;
+  --ows-flyout-transform: translate(-50%, -50%);
+}
+```
+
+- Set the opposite side to `auto` whenever you set one (`top` with `bottom: auto`, `left` with `right: auto`), or the popup stretches between both edges.
+- A centered popup taller than the window is cut off at top and bottom; lower `walletSizeY` if your users have short windows.
+- The narrow-screen drawer ignores these properties.
+- With the wagmi connector (`@1shotapi/wagmi-connector`), which creates its own container unless you pass `container`, set the variables on `:root` or pass your own `container`.
+- Needs `@1shotapi/ows-provider` 0.10.0 or later; older versions always use the lower-right corner.
+
 ### Solana — Wallet Standard (`proxy.solana`)
 
 Solana dapps discover wallets via **Wallet Standard** on the Host page (not a Phantom `window.solana` shim). Opt in explicitly after `OWSProxy.create`:
@@ -89,8 +137,8 @@ proxy.solana.unregisterSolanaWallet();
 | Connect | Calls Branding `solana.getAccountAddress` (session → cache → signer) |
 | `signMessage` | Branding consent (`SolanaSignModal`) → Ed25519; Standard returns `{ signedMessage: input.message, signature, signatureType: "ed25519" }` |
 | `signIn` (SIWS) | Branding builds CAIP-122 message + `SiwsModal`; returns `{ account, signedMessage, signature }` — verifiers must use returned bytes |
-| `signTransaction` | Branding consent → Ed25519 over message bytes; Host merges into wire. No Branding RPC submit. Cluster must match wallet Solana selection when provided. |
-| `signAndSendTransaction` | Same consent + sign; **Branding submits via Alchemy** and returns a base58 tx signature. Hosts do not supply an RPC URL or API key. Fee payer must be the user. |
+| `signTransaction` | Branding consent → Ed25519 over message bytes; Host merges into wire. No Branding RPC submit. Cluster must match wallet Solana selection when provided. Fee payer must be the user, who pays the fee in SOL: the 1Shot Relayer never takes part. |
+| `signAndSendTransaction` | Same consent + sign; **Branding submits via Alchemy** and returns a base58 tx signature. Hosts do not supply an RPC URL or API key. Build it with the user as fee payer; the user may then pay the fee in a token through the 1Shot Relayer (below). |
 
 Wire methods also exist on `proxy.solana` for non-Standard hosts:
 
@@ -111,11 +159,30 @@ const { account, signedMessage, signature } = await proxy.solana.signIn({
 // wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ account, chain, transaction })
 ```
 
+#### `signAndSendTransaction` fee sponsoring
+
+The consent modal lets the user pay the network fee in SOL or, when the 1Shot Relayer supports the cluster, in a token (USDC today). The Host does nothing to opt in and must not wire the relayer in itself: always build the transaction with the user as fee payer.
+
+When the user picks a token, the wallet rebuilds the transaction before signing:
+
+- the 1Shot Relayer becomes the fee payer, and the blockhash is replaced with a fresh one;
+- a compute unit limit and price are set (yours are kept when within the relayer's caps);
+- one SPL `TransferChecked` paying the relayer is appended as the last instruction;
+- your instructions keep their order and index.
+
+What this means for the Host:
+
+- **Use the returned signature.** A Solana transaction id is the fee payer's signature, so the id is the relayer's, not one you can derive from the transaction you built. Never pre-compute it.
+- The call resolves once the transaction has been submitted, not confirmed. Confirm it with your own RPC.
+- Send options such as `skipPreflight` have no effect on a sponsored transaction.
+- Rent is still paid by the user in SOL: the relayer pays the fee only and funds no accounts.
+- Sponsoring is not offered, and the user pays in SOL, for transactions that use address lookup tables or a v1 message, use a durable nonce, already reference the relayer's accounts, repeat a Compute Budget instruction, or have no room for the added instructions (instruction count, 1232-byte size, signature or compute limits). The modal states the reason. Nothing that works with SOL is rejected.
+
 Switch the wallet to the target Solana cluster (`switchChain` / UI) before signing txs. Branding must `wallet.solana.register(provider)` or Host calls reject.
 
 ### Local / HTTPS notes
 
-- Passkeys require a **secure-context ancestor chain**. The Host page must be HTTPS (or `localhost`) when the wallet iframe is HTTPS.
+- Passkeys require a **secure-context ancestor chain**. The Host page must be HTTPS, including in local development: `http://localhost` fails at the passkey step. See [Local development needs HTTPS](#local-development-needs-https).
 - Dev wallet URL: your ngrok or local Vite origin root (e.g. `https://….ngrok-free.app/`).
 - Production wallet URL: **`https://wallet.1shotapi.com/`** (Signing Layer at `/signer/` on the same origin — do not embed `/signer/` from the host). Branding and Signing are same-origin only; `/signer/` is served with `frame-ancestors 'self'`.
 - Safari / iOS WebKit cannot create passkeys inside a **cross-origin** wallet iframe. The branding layer detects this and opens **`https://wallet.1shotapi.com/create/`** in a new tab (same origin as the wallet). Allow pop-ups from the embedding page so that handoff can complete; no host code changes are required.
@@ -554,8 +621,9 @@ direct parent frame**. It refuses, before Postmate sees the message:
   `safari-web-extension:`) or an opaque (`null`) origin.
 
 A refused embedder simply never connects: `OWSProxy.create` does not resolve.
-Embed the wallet with `OWSProxy` from a normal `https://` page (or
-`http://localhost` in development).
+Embed the wallet with `OWSProxy` from a normal `https://` page. In development
+that means serving your local app over HTTPS as well (see
+[Local development needs HTTPS](#local-development-needs-https)).
 
 Browser-extension hosting is **shelved**. Any installed extension could frame
 the wallet and the wallet cannot tell which one it is, so it could make the

@@ -2,7 +2,8 @@
 name: public-relayer
 description: >-
   Integrate a client app with the 1Shot public relayer JSON-RPC API to submit
-  gas-abstracted EIP-7710 delegated transactions on EVM chains. Use when the
+  gas-abstracted EIP-7710 delegated transactions on EVM chains, or sponsored
+  Solana transactions (relayer fee payer, fee paid in USDC). Use when the
   host or backend calls relayer_* methods directly, redeems a delegation context
   from wallet_requestExecutionPermissions (embedded 1Shot Wallet or MetaMask),
   verifies relayer webhooks, builds MetaMask/local-signer delegation flows, or
@@ -11,14 +12,15 @@ description: >-
   wallet.1shotapi.com alone (OWSProxy, configure, eth_requestAccounts,
   eth_sendTransaction) — the wallet calls the relayer internally; use the
   1shot-wallet skill instead. Trigger on relayer_send7710Transaction,
-  relayer_estimate7710Transaction, relayer_getCapabilities, relayer_getFeeData,
+  relayer_estimate7710Transaction, relayer_estimateSolanaTransaction,
+  relayer_sendSolanaTransaction, relayer_getCapabilities, relayer_getFeeData,
   relayer_getStatus, EIP-7710/7715 delegations, requestExecutionPermissions,
   decodeDelegations, agent-wallet redelegate/auth7702, or gas-abstracted txs
   via a third-party relay.
 license: MIT
 metadata:
   author: 1Shot-API
-  version: "1.4.0"
+  version: "1.5.0"
   repository: https://github.com/1Shot-API/skills
 ---
 
@@ -44,6 +46,7 @@ The relayer accepts a signed MetaMask delegation from a `7702StatelessDelegator`
 - Locking in a relayer gas price for a quote window
 - Receiving and verifying signed webhook events from the relayer
 - Redeeming a signed delegation `context` returned by the embedded 1Shot Wallet (`wallet_requestExecutionPermissions`) or MetaMask (`requestExecutionPermissions`)
+- Letting a Solana user transact without SOL: the relayer is the fee payer and the user pays the fee in USDC inside the transaction (see [Solana](#solana-sponsored-transactions))
 
 ## When NOT to use this skill
 
@@ -276,6 +279,14 @@ If polling is unavoidable, call `relayer_getStatus` with `{ id: <TaskId>, logs: 
 | 400  | Rejected  | yes (has `message`) |
 | 500  | Reverted  | yes (has `data`)    |
 
+## Solana sponsored transactions
+
+The same endpoint sponsors Solana transactions. The flow differs from EVM: there are no delegations. The client builds a transaction with the relayer's `feePayer` (from `relayer_getCapabilities(["solana:devnet"])`), a compute budget, its own instructions and an SPL `TransferChecked` to `feeReceiverTokenAccount`. It calls `relayer_estimateSolanaTransaction`, rebuilds the transfer with `requiredPaymentAmount`, signs as the user only, and calls `relayer_sendSolanaTransaction` with the estimate's `context`. `relayer_getStatus` then reports Confirmed (200), Rejected (400: never landed, no fee charged) or Reverted (500: landed and failed). Read [references/solana.md](references/solana.md) for the rules, units, errors and a `@solana/kit` example.
+
+## Rate limit
+
+The estimate and send methods (EVM and Solana) share a per-IP rate limit counted per JSON-RPC call, so a batch of n sends costs n. Over it, every request in the body gets `4203` with `data.retryAfterSeconds` (and an HTTP `Retry-After` header). Back off for that long. `relayer_getCapabilities`, `relayer_getFeeData` and `relayer_getStatus` are not limited, so polling status is safe.
+
 ## Decisions cheat sheet
 
 - **Quote fee how?**: when the signed bundle exists, prefer **`relayer_estimate7710Transaction`** (single-chain) or **`relayer_estimate7710TransactionMultichain`** (multichain) — the relayer simulates gas and returns `requiredPaymentAmount` (**atoms**) plus signed `context`. Use **`relayer_getFeeData`** only for rough quotes before the bundle is built; its **`minFee` is a human decimal** (`"0.01"`), not atoms.
@@ -344,6 +355,7 @@ const taskId = await rpc("relayer_send7710Transaction", {
 | 4200 | Insufficient Payment       | Increase `feeAmount` to at least `requiredPaymentAmount` / `minFee`; re-sign.                                       |
 | 4201 | Invalid Signature          | Re-sign the delegation; ensure `salt` is fresh and `signer` matches `from`.                                         |
 | 4202 | Unsupported Payment Token  | Pick a token from `relayer_getCapabilities` for the chain.                                                          |
+| 4203 | Rate Limit Exceeded        | Wait `data.retryAfterSeconds`, then retry. Polling `relayer_getStatus` is not limited.                              |
 | 4204 | Quote Expired              | Re-run estimate (or re-fetch `relayer_getFeeData`) and resubmit within ~30s.                                        |
 | 4206 | Unsupported Chain          | Confirm the `chainId` appears in `relayer_getCapabilities`.                                                         |
 | 4209 | Unsupported Capability     | Adjust delegation scope/caveats; check the relayer supports the call type.                                          |
@@ -461,6 +473,7 @@ End-to-end, the user owns their key (passkey), pays only the per-tx fee (ERC-20)
 
 ## Additional resources
 
+- [references/solana.md](references/solana.md) — Solana sponsored transactions: methods, transaction rules, units, status mapping, errors and a `@solana/kit` example. Read this before building Solana transactions for the relayer.
 - [references/schemas.md](references/schemas.md) — full JSON-RPC method signatures, schemas, status/error codes, JWKS body shape. Read this when you need exact parameter shapes, the complete error catalog, or the on-the-wire webhook payload format.
 - [references/examples.md](references/examples.md) — runnable TypeScript patterns: MetaMask browser flow (Example 0), embedded wallet direct grant (Example 0b, Path B1), embedded wallet session key + redelegation (Example 0c, Path B2), **agent-wallet CLI + redelegate (Example 0d, Path D)**, estimate-first single-chain and multichain flows, self-sponsored, sponsored, webhook receiver with Ed25519 verification. Read this when you're about to write client code or want to copy a known-good integration shape.
 - `1shot-wallet` skill — embed the 1Shot Wallet (OWS Host Layer). Required for Path A and Path B; companion for **Path B** delegation execution only (not required for embed-only sends).
